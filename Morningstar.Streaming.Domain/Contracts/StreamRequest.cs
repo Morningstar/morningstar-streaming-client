@@ -1,4 +1,5 @@
 using System.Runtime.Serialization;
+using Newtonsoft.Json;
 
 namespace Morningstar.Streaming.Domain.Contracts
 {
@@ -41,5 +42,14 @@ namespace Morningstar.Streaming.Domain.Contracts
         /// </summary>
         [DataMember]
         public string[] EventTypes { get; set; } = null!;
+
+        /// <summary>
+        /// Optional. When set to <c>true</c>, a snapshot of current data is sent to the client for all
+        /// requested investments and event types, delivered once before any live stream data begins.
+        /// Defaults to <c>false</c> when omitted, meaning no snapshot is sent.
+        /// </summary>
+        [DataMember]
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public bool? IncludeSnapshot { get; set; }
     }
 }

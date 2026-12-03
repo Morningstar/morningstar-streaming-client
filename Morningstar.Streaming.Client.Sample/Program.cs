@@ -143,7 +143,12 @@ class Program
                             EventTypes.Trade,
                             EventTypes.TradeCancellation,
                             EventTypes.TradeCorrection
-                        }
+                        },
+                        // Setting IncludeSnapshot to true will cause a snapshot of the current data
+                        // for all requested investments and event types to be sent once, before any
+                        // live streaming data begins. This is useful if you need the current state of
+                        // the data immediately rather than waiting for the next live update.
+                        IncludeSnapshot = true
                     },
                     DurationSeconds = 120,
                     StreamingFormat = "avro",
