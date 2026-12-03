@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Morningstar.Streaming.Client.Clients;
@@ -14,6 +13,7 @@ namespace Morningstar.Streaming.Client.Services.WebSockets
         // Task.Delay's documented safe upper bound (int.MaxValue milliseconds); NoticeMinutes is
         // server-controlled input and must never be allowed to exceed it.
         private static readonly TimeSpan MaxRetirementTimeout = TimeSpan.FromMilliseconds(int.MaxValue);
+        private static readonly TimeSpan ArbitrationRecoveryTimeout = TimeSpan.FromMinutes(2);
         private readonly ILogger<WebSocketConsumer> logger;
         private readonly IStreamingApiClient client;
         private readonly string wsUrl;
@@ -107,40 +107,29 @@ namespace Morningstar.Streaming.Client.Services.WebSockets
                         return;
                     }
 
-                    // Admin/Disconnect notice observed: bring up a replacement connection while the
-                    // current one keeps running, then dedupe messages between them until it is safe
-                    // to retire the old one.
                     var noticeMinutes = active.NoticeReceived.Task.Result;
                     var retirementTimeout = ClampRetirementTimeout(noticeMinutes.HasValue ? TimeSpan.FromMinutes(noticeMinutes.Value) : defaultArbitrationRetirementTimeout);
-                    var incoming = StartPhysicalSession(new TaskCompletionSource<bool>(), coordinator, isIncomingSession: true, cancellationToken);
-                    coordinator.BeginOverlap();
-
-                    var timedOut = await WaitForRetirementAsync(active, coordinator, retirementTimeout, cancellationToken);
-                    var confirmed = coordinator.DuplicateSeenOnIncoming.IsCompletedSuccessfully;
-                    var replacementFailed = incoming.RunTask.IsFaulted;
-
-                    if (!active.RunTask.IsCompleted)
+                    var replacement = await TryHandoverAsync(active, coordinator, retirementTimeout, cancellationToken);
+                    if (replacement != null)
                     {
-                        active.GracefulCloseSource.Cancel();
+                        active.GracefulCloseSource.Dispose();
+                        active = replacement;
+                        continue;
                     }
 
+                    // This notice is one-shot. Keep the original session (and its reconnect loop)
+                    // until it ends, rather than processing the same notice again.
                     await IgnoreExceptionsAsync(active.RunTask);
-                    NotifyArbitrationCompleted(new ArbitrationOutcome(topicGuid, purpose, confirmed, replacementFailed, timedOut));
-                    active.GracefulCloseSource.Dispose();
-                    coordinator.EndOverlap();
-
-                    if (replacementFailed)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var recovered = await TryRecoverAsync(coordinator, cancellationToken);
+                    if (recovered == null)
                     {
-                        // Never promote a connection that never came up - the old one is already
-                        // gone too (that's why we got here), so there is nothing left to serve this
-                        // subscription with. Already reported via OnArbitrationCompleted(ReplacementFailed=true).
-                        logger.LogError("Replacement WebSocket connection failed to establish during arbitration for subscription {SubscriptionId}; ending consumer.", topicGuid);
-                        await IgnoreExceptionsAsync(incoming.RunTask);
-                        incoming.GracefulCloseSource.Dispose();
+                        NotifyDisconnected(wsUrl, RetriesExhaustedDisconnectType);
                         return;
                     }
 
-                    active = incoming;
+                    active.GracefulCloseSource.Dispose();
+                    active = recovered;
                 }
 
                 await IgnoreExceptionsAsync(active.RunTask);
@@ -157,8 +146,6 @@ namespace Morningstar.Streaming.Client.Services.WebSockets
             }
             finally
             {
-                // Disposes whichever session is still current: a no-op if the arbitration loop already
-                // disposed it during a handover, but the only place the very last session gets disposed.
                 active.GracefulCloseSource.Dispose();
                 channel.Writer.Complete();
                 await logTask;
@@ -168,52 +155,190 @@ namespace Morningstar.Streaming.Client.Services.WebSockets
             }
         }
 
-        /// <summary>
-        /// Waits until either the incoming connection has seen one duplicated message (proof it has
-        /// caught up with the retiring one), the retiring connection ends on its own - e.g. the server
-        /// kills it - or the given timeout elapses (e.g. the server told us via NoticeMinutes it would
-        /// disconnect us by now, but never confirmed dedupe) - whichever happens first.
-        /// </summary>
-        /// <returns>True if the timeout elapsed before either of the other two outcomes.</returns>
-        private static async Task<bool> WaitForRetirementAsync(PhysicalSession retiring, ArbitrationCoordinator coordinator, TimeSpan timeout, CancellationToken cancellationToken)
+        private async Task<PhysicalSession?> TryHandoverAsync(PhysicalSession retiring, ArbitrationCoordinator coordinator, TimeSpan timeout, CancellationToken cancellationToken)
         {
-            var cancellationTask = Task.Delay(Timeout.Infinite, cancellationToken);
-            var timeoutTask = Task.Delay(timeout, cancellationToken);
-            var completed = await Task.WhenAny(retiring.RunTask, coordinator.DuplicateSeenOnIncoming, timeoutTask, cancellationTask);
-            return completed == timeoutTask;
+            using var waitSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var incoming = StartPhysicalSession(NewConnectionSignal(), coordinator, isIncomingSession: true, cancellationToken);
+            var promoted = false;
+            try
+            {
+                var timeoutTask = Task.Delay(timeout, waitSource.Token);
+                var confirmation = coordinator.DuplicateSeenOnIncoming;
+                var trigger = await Task.WhenAny(retiring.RunTask, incoming.RunTask, confirmation, timeoutTask).WaitAsync(waitSource.Token);
+                var timedOut = trigger == timeoutTask;
+                var readinessDeadline = Task.Delay(ArbitrationRecoveryTimeout, waitSource.Token);
+
+                // The deadline waives duplicate confirmation, not connection readiness.
+                while (!retiring.RunTask.IsCompleted && !incoming.RunTask.IsCompleted)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var readiness = incoming.Readiness;
+                    if (readiness.IsCompleted)
+                    {
+                        if (!ReferenceEquals(readiness, incoming.Readiness))
+                        {
+                            continue;
+                        }
+
+                        if (readiness.IsCompletedSuccessfully && readiness.Result && !incoming.RunTask.IsCompleted)
+                        {
+                            await retiring.GracefulCloseSource.CancelAsync();
+                            await IgnoreExceptionsAsync(retiring.RunTask);
+                        }
+                        break;
+                    }
+
+                    var completed = await Task.WhenAny(retiring.RunTask, incoming.RunTask, readiness, readinessDeadline).WaitAsync(waitSource.Token);
+                    if (completed == readinessDeadline)
+                    {
+                        break;
+                    }
+                }
+
+                // Recheck after the original drains: the new socket can drop during that wait.
+                var ready = retiring.RunTask.IsCompleted && await WaitForReadyAsync(incoming, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                promoted = ready;
+                NotifyArbitrationCompleted(new ArbitrationOutcome(topicGuid, purpose, promoted && confirmation.IsCompletedSuccessfully, !promoted, timedOut));
+                if (!promoted)
+                {
+                    logger.LogWarning("Replacement WebSocket unavailable after arbitration for topic {TopicGuid}; keeping the original session if it is still running.", topicGuid);
+                }
+
+                return promoted ? incoming : null;
+            }
+            finally
+            {
+                await waitSource.CancelAsync();
+                coordinator.EndOverlap();
+                if (!promoted)
+                {
+                    await StopSessionAsync(incoming);
+                }
+            }
         }
+
+        private async Task<PhysicalSession?> TryRecoverAsync(ArbitrationCoordinator coordinator, CancellationToken cancellationToken)
+        {
+            logger.LogWarning("No WebSocket remains after arbitration for topic {TopicGuid}; recovering the existing subscription.", topicGuid);
+            await Task.Delay(Random.Shared.Next(500, 1501), cancellationToken);
+            var recovery = StartPhysicalSession(NewConnectionSignal(), coordinator, isIncomingSession: false, cancellationToken);
+            var ready = false;
+            try
+            {
+                var connected = await WaitForReadyAsync(recovery, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                ready = connected;
+                if (ready)
+                {
+                            NotifyReconnected(wsUrl, "ArbitrationRecovery");
+                    return recovery;
+                }
+
+                logger.LogError("WebSocket recovery exhausted after arbitration for topic {TopicGuid}.", topicGuid);
+                return null;
+            }
+            finally
+            {
+                if (!ready)
+                {
+                    await StopSessionAsync(recovery);
+                }
+            }
+        }
+
+        private static async Task<bool> WaitForReadyAsync(PhysicalSession session, CancellationToken cancellationToken)
+        {
+            using var waitSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            waitSource.CancelAfter(ArbitrationRecoveryTimeout);
+            try
+            {
+                while (!session.RunTask.IsCompleted)
+                {
+                    var readiness = session.Readiness;
+                    await Task.WhenAny(session.RunTask, readiness).WaitAsync(waitSource.Token);
+                    if (readiness.IsCompletedSuccessfully && readiness.Result)
+                    {
+                        if (ReferenceEquals(readiness, session.Readiness))
+                        {
+                            return !session.RunTask.IsCompleted;
+                        }
+                    }
+                    else if (readiness.IsCompleted && ReferenceEquals(readiness, session.Readiness))
+                    {
+                        return false;
+                    }
+                }
+
+                return false;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
+        }
+
+        private async Task StopSessionAsync(PhysicalSession session)
+        {
+            try
+            {
+                if (!session.RunTask.IsCompleted)
+                {
+                    await session.GracefulCloseSource.CancelAsync();
+                }
+                await IgnoreExceptionsAsync(session.RunTask);
+            }
+            finally
+            {
+                session.GracefulCloseSource.Dispose();
+            }
+        }
+
+        private static TaskCompletionSource<bool> NewConnectionSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private PhysicalSession StartPhysicalSession(TaskCompletionSource<bool> connectedTcs, ArbitrationCoordinator coordinator, bool isIncomingSession, CancellationToken cancellationToken)
         {
-            var noticeReceived = new TaskCompletionSource<int?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var gracefulCloseSource = new CancellationTokenSource();
+            var session = new PhysicalSession(connectedTcs);
+            if (isIncomingSession)
+            {
+                coordinator.BeginOverlap(session);
+            }
 
-            var runTask = client.SubscribeAsync(
+            session.RunTask = RunSessionAsync();
+            return session;
+
+            async Task RunSessionAsync() => await client.SubscribeAsync(
                 topicGuid,
                 wsUrl,
                 purpose,
-                BuildMessageHandler(coordinator, isIncomingSession),
+                BuildMessageHandler(coordinator, session),
                 connectedTcs,
                 cancellationToken,
                 counterLogger,
                 latencyLogger,
                 sequenceLogger,
                 sequenceDetector,
-                onDisconnectNoticeReceived: noticeMinutes => noticeReceived.TrySetResult(noticeMinutes),
-                gracefulCloseToken: gracefulCloseSource.Token,
-                onDisconnected: disconnectType => NotifyDisconnected(wsUrl, disconnectType),
-                onReconnected: previousDisconnectType => NotifyReconnected(wsUrl, previousDisconnectType));
-
-            return new PhysicalSession(runTask, noticeReceived, gracefulCloseSource);
+                onDisconnectNoticeReceived: noticeMinutes => session.NoticeReceived.TrySetResult(noticeMinutes),
+                gracefulCloseToken: session.GracefulCloseSource.Token,
+                onDisconnected: disconnectType =>
+                {
+                    session.MarkDisconnected();
+                    NotifyDisconnected(wsUrl, disconnectType);
+                },
+                onReconnected: previousDisconnectType =>
+                {
+                    session.MarkReconnected();
+                    NotifyReconnected(wsUrl, previousDisconnectType);
+                });
         }
 
-        private Func<string, Task<bool>> BuildMessageHandler(ArbitrationCoordinator coordinator, bool isIncomingSession) => message =>
+        private Func<string, Task<bool>> BuildMessageHandler(ArbitrationCoordinator coordinator, PhysicalSession session) => message =>
         {
             if (coordinator.IsOverlapping)
             {
                 var (performanceId, eventType, sequenceNumber) = TryParseSequenceKey(message);
 
-                if (!coordinator.TryClaim(performanceId, eventType, sequenceNumber, isIncomingSession))
+                if (!coordinator.TryClaim(performanceId, eventType, sequenceNumber, session))
                 {
                     // Already forwarded by the other, overlapping connection - suppress from both
                     // the file log and sequence telemetry; this is an expected handover artifact,
@@ -331,7 +456,18 @@ namespace Morningstar.Streaming.Client.Services.WebSockets
         }
 
         /// <summary>A single physical WebSocket connection under management by this logical subscription.</summary>
-        private sealed record PhysicalSession(Task RunTask, TaskCompletionSource<int?> NoticeReceived, CancellationTokenSource GracefulCloseSource);
+        private sealed class PhysicalSession(TaskCompletionSource<bool> connected)
+        {
+            private TaskCompletionSource<bool> readiness = connected;
+            public Task RunTask { get; set; } = Task.CompletedTask;
+            public TaskCompletionSource<int?> NoticeReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public CancellationTokenSource GracefulCloseSource { get; } = new();
+            public Task<bool> Readiness => Volatile.Read(ref readiness).Task;
+
+            public void MarkDisconnected() => Volatile.Write(ref readiness, NewConnectionSignal());
+
+            public void MarkReconnected() => Volatile.Read(ref readiness).TrySetResult(true);
+        }
 
         /// <summary>
         /// Tracks message-forwarding dedup while two physical connections are running concurrently
@@ -344,32 +480,39 @@ namespace Morningstar.Streaming.Client.Services.WebSockets
         /// </summary>
         private sealed class ArbitrationCoordinator
         {
-            private readonly ConcurrentDictionary<(string PerformanceId, string EventType, long Sequence), byte> claimed = new();
-            private readonly ConcurrentDictionary<string, byte> expectedKeys = new();
-            private readonly ConcurrentDictionary<string, byte> confirmedKeys = new();
-            private volatile TaskCompletionSource<bool> allKeysConfirmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            private volatile bool overlapping;
+            private readonly object gate = new();
+            private readonly Dictionary<(string PerformanceId, string EventType, long Sequence), bool> claimed = new();
+            private readonly HashSet<string> expectedKeys = new();
+            private readonly HashSet<string> confirmedKeys = new();
+            private TaskCompletionSource<bool> allKeysConfirmed = NewConnectionSignal();
+            private volatile PhysicalSession? incoming;
 
-            public bool IsOverlapping => overlapping;
+            public bool IsOverlapping => incoming != null;
 
             /// <summary>Completes once the incoming connection has delivered a message for every PerformanceId the retiring connection delivered during the overlap.</summary>
             public Task DuplicateSeenOnIncoming => allKeysConfirmed.Task;
 
-            public void BeginOverlap()
+            public void BeginOverlap(PhysicalSession replacement)
             {
-                allKeysConfirmed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                overlapping = true;
+                lock (gate)
+                {
+                    allKeysConfirmed = NewConnectionSignal();
+                    incoming = replacement;
+                }
             }
 
             public void EndOverlap()
             {
-                overlapping = false;
-                claimed.Clear();
-                expectedKeys.Clear();
-                confirmedKeys.Clear();
+                lock (gate)
+                {
+                    incoming = null;
+                    claimed.Clear();
+                    expectedKeys.Clear();
+                    confirmedKeys.Clear();
+                }
             }
 
-            public bool TryClaim(string? performanceId, string? eventType, long? sequenceNumber, bool isIncomingSession)
+            public bool TryClaim(string? performanceId, string? eventType, long? sequenceNumber, PhysicalSession session)
             {
                 if (performanceId is null || eventType is null || sequenceNumber is null)
                 {
@@ -377,40 +520,38 @@ namespace Morningstar.Streaming.Client.Services.WebSockets
                     return true;
                 }
 
-                var claimedNow = claimed.TryAdd((performanceId, eventType, sequenceNumber.Value), 0);
-
-                if (!isIncomingSession)
+                lock (gate)
                 {
-                    // Retiring connection: every distinct instrument it still delivers during the
-                    // overlap is one the incoming connection must also prove it has caught up on.
-                    expectedKeys.TryAdd(performanceId, 0);
-                }
-                else if (!claimedNow)
-                {
-                    // Incoming connection delivered a message already forwarded by the retiring one -
-                    // proof of catch-up for this specific PerformanceId.
-                    confirmedKeys.TryAdd(performanceId, 0);
+                    if (incoming == null)
+                    {
+                        return true;
+                    }
 
-                    if (expectedKeys.Count > 0 && AllExpectedKeysConfirmed())
+                    var isIncoming = ReferenceEquals(incoming, session);
+                    if (!isIncoming)
+                    {
+                        expectedKeys.Add(performanceId);
+                    }
+
+                    var key = (performanceId, eventType, sequenceNumber.Value);
+                    if (claimed.TryAdd(key, isIncoming))
+                    {
+                        return true;
+                    }
+
+                    // A replay on the same socket isn't proof that the other socket caught up.
+                    if (claimed[key] == isIncoming)
+                    {
+                        return true;
+                    }
+
+                    if (confirmedKeys.Add(performanceId) && confirmedKeys.Count == expectedKeys.Count)
                     {
                         allKeysConfirmed.TrySetResult(true);
                     }
+
+                    return false;
                 }
-
-                return claimedNow;
-            }
-
-            private bool AllExpectedKeysConfirmed()
-            {
-                foreach (var key in expectedKeys.Keys)
-                {
-                    if (!confirmedKeys.ContainsKey(key))
-                    {
-                        return false;
-                    }
-                }
-
-                return true;
             }
         }
     }

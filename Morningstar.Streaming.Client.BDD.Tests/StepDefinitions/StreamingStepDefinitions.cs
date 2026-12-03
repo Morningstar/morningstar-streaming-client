@@ -44,6 +44,7 @@ public class StreamingStepDefinitions
         public required Func<string, Task<bool>> OnMessage { get; init; }
         public required Action<int?> OnDisconnectNotice { get; init; }
         public TaskCompletionSource RunCompletion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public required TaskCompletionSource<bool> Connected { get; init; }
     }
 
 
@@ -230,14 +231,18 @@ public class StreamingStepDefinitions
                 It.IsAny<CancellationToken>(),
                 It.IsAny<Action<string>>(),
                 It.IsAny<Action<string>>()))
-            .Returns((Guid _, string _, string? _, Func<string, Task<bool>> onMessage, TaskCompletionSource<bool> connected, CancellationToken _, ICounterLogger? _, ILatencyLogger? _, ISequenceLogger? _, SequenceGapDetector? _, Action<int?> onNotice, CancellationToken _, Action<string> _, Action<string> _) =>
+            .Returns((Guid _, string _, string? _, Func<string, Task<bool>> onMessage, TaskCompletionSource<bool> connected, CancellationToken _, ICounterLogger? _, ILatencyLogger? _, ISequenceLogger? _, SequenceGapDetector? _, Action<int?> onNotice, CancellationToken gracefulClose, Action<string> _, Action<string> _) =>
             {
-                var connection = new FakeStreamingConnection { OnMessage = onMessage, OnDisconnectNotice = onNotice };
+                var connection = new FakeStreamingConnection { OnMessage = onMessage, OnDisconnectNotice = onNotice, Connected = connected };
+                gracefulClose.Register(() => connection.RunCompletion.TrySetResult());
                 lock (connectionsLock)
                 {
                     streamingConnections.Add(connection);
+                    if (streamingConnections.Count <= 2)
+                    {
+                        connected.TrySetResult(true);
+                    }
                 }
-                connected.TrySetResult(true);
                 return connection.RunCompletion.Task;
             });
 
@@ -286,10 +291,31 @@ public class StreamingStepDefinitions
         GetConnection(0).RunCompletion.TrySetResult();
     }
 
+    [Then(@"the original connection is still running")]
+    public void ThenTheOriginalConnectionIsStillRunning()
+    {
+        Assert.False(GetConnection(0).RunCompletion.Task.IsCompleted);
+    }
+
     [When(@"the replacement connection fails to establish")]
     public void WhenTheReplacementConnectionFailsToEstablish()
     {
         GetConnection(1).RunCompletion.TrySetException(new InvalidOperationException("Replacement connection refused"));
+    }
+
+    [When(@"the recovery connection fails to establish")]
+    public async Task WhenTheRecoveryConnectionFailsToEstablish()
+    {
+        await WaitUntilAsync(() => ConnectionCount() >= 3);
+        GetConnection(2).RunCompletion.TrySetException(new InvalidOperationException("Recovery connection refused"));
+    }
+
+    [Then(@"the subscription recovers on a fresh connection")]
+    public async Task ThenTheSubscriptionRecoversOnAFreshConnection()
+    {
+        await WaitUntilAsync(() => ConnectionCount() >= 3);
+        GetConnection(2).Connected.TrySetResult(true);
+        Assert.True(await GetConnection(2).OnMessage("""{"EventType":"Trade","PerformanceId":"0P0000038R","SequenceNumber":2}"""));
     }
 
     [Then(@"no replacement connection is created")]
