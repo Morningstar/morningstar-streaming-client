@@ -207,7 +207,10 @@ var subscriptionRequest = new StartSubscriptionRequest
             EventTypes.Trade,
             EventTypes.TradeCancellation,
             EventTypes.TradeCorrection
-        }
+        },
+        // Request a one-time snapshot of current data for all requested investments and event
+        // types, delivered before any live streaming data begins. Defaults to false if omitted.
+        IncludeSnapshot = true
     },
     DurationSeconds = 300, // Run for 5 minutes
     StreamingFormat = "avro",
@@ -363,7 +366,30 @@ EventTypes = new[]
 }
 ```
 
-### 3. Long-Running Subscriptions
+### 3. Requesting an Initial Snapshot
+
+Set `IncludeSnapshot` to `true` to receive a one-time snapshot of current data for all requested
+investments and event types before live streaming data begins. This is useful when you need the
+current state of the data immediately rather than waiting for the next live update. It defaults to
+`false` (no snapshot) when omitted.
+
+```csharp
+streamRequest = new StreamRequest
+{
+    Investments = new List<Investments>
+    {
+        new Investments
+        {
+            IdType = "PerformanceId",
+            Ids = new List<string> { "0P000003PE" }
+        }
+    },
+    EventTypes = new[] { EventTypes.LastPrice },
+    IncludeSnapshot = true
+};
+```
+
+### 4. Long-Running Subscriptions
 
 ```csharp
 var request = new StartSubscriptionRequest
@@ -373,7 +399,7 @@ var request = new StartSubscriptionRequest
 };
 ```
 
-### 4. Managing Multiple Subscriptions
+### 5. Managing Multiple Subscriptions
 
 ```csharp
 var sub1 = await canaryService.StartLevel1SubscriptionAsync(request1);
