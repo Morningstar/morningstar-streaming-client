@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.WebSockets;
+using System.Text;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -43,6 +45,43 @@ namespace Morningstar.Streaming.Client.Tests.ClientTests
                 mockTokenProvider.Object,
                 mockAvroBinaryDeserializer.Object
             );
+        }
+
+        [Fact]
+        public async Task ReceiveLoop_HeartbeatAcknowledgementFailure_RequestsReconnect()
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var socket = new Mock<WebSocket>();
+            socket.SetupGet(ws => ws.State).Returns(WebSocketState.Open);
+            var receiveCount = 0;
+            var receivingAgain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            socket.Setup(ws => ws.ReceiveAsync(It.IsAny<ArraySegment<byte>>(), It.IsAny<CancellationToken>()))
+                .Returns(async (ArraySegment<byte> buffer, CancellationToken token) =>
+                {
+                    if (Interlocked.Increment(ref receiveCount) == 1)
+                    {
+                        var heartbeat = Encoding.UTF8.GetBytes($$"""{"EventType":"{{EventTypes.HeartBeat}}"}""");
+                        heartbeat.CopyTo(buffer.AsSpan());
+                        return new WebSocketReceiveResult(heartbeat.Length, WebSocketMessageType.Text, true);
+                    }
+
+                    receivingAgain.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    throw new InvalidOperationException("The pending receive should be cancelled.");
+                });
+            socket.Setup(ws => ws.SendAsync(It.IsAny<ArraySegment<byte>>(), WebSocketMessageType.Text, true, It.IsAny<CancellationToken>()))
+                .Returns(async (ArraySegment<byte> _, WebSocketMessageType _, bool _, CancellationToken _) =>
+                {
+                    await receivingAgain.Task.WaitAsync(timeout.Token);
+                    throw new WebSocketException("Heartbeat acknowledgement failed.");
+                });
+
+            var result = await streamingApiClient.StartReceiveLoopAsync(
+                Guid.NewGuid(), socket.Object, _ => Task.FromResult(true), timeout.Token,
+                null, null, null, null, null, CancellationToken.None);
+
+            result.ShouldReconnect.Should().BeTrue();
+            result.Kind.Should().Be(StreamingApiClient.DisconnectKind.Unexpected);
         }
 
         [Fact]

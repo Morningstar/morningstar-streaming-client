@@ -27,7 +27,7 @@ namespace Morningstar.Streaming.Client.Clients
         private const string ExpectedDisconnectType = "Expected";
         private const string UnexpectedDisconnectType = "Unexpected";
 
-        private enum DisconnectKind
+        internal enum DisconnectKind
         {
             Unexpected,
             Expected
@@ -37,7 +37,7 @@ namespace Morningstar.Streaming.Client.Clients
 
         internal readonly record struct TelemetryItem(WebSocketMessageType MessageType, string jsonMessage, long ReceivedAtMillis);
 
-        private readonly record struct ReceiveLoopResult(bool ShouldReconnect, DisconnectKind Kind);
+        internal readonly record struct ReceiveLoopResult(bool ShouldReconnect, DisconnectKind Kind);
 
         public StreamingApiClient(
             IApiHelper apiHelper,
@@ -265,6 +265,11 @@ namespace Morningstar.Streaming.Client.Clients
                     HandleCancellation(connected, ex, "Cancellation requested. Stopping WebSocket connection.");
                     return;
                 }
+                catch (OperationCanceledException ex) when (gracefulCloseToken.IsCancellationRequested)
+                {
+                    HandleCancellation(connected, ex, "WebSocket retirement requested during connect.");
+                    return;
+                }
                 catch (Exception ex)
                 {
                     if (!await HandleConnectionFailureAsync(
@@ -347,22 +352,30 @@ namespace Morningstar.Streaming.Client.Clients
 
         private async Task<ClientWebSocket> ConnectWebSocketAsync(string url, string? purpose, CancellationToken cancellationToken)
         {
+            var authorization = await tokenProvider.CreateBearerTokenAsync().WaitAsync(cancellationToken);
             var ws = new ClientWebSocket();
-            ws.Options.SetRequestHeader("Authorization", await tokenProvider.CreateBearerTokenAsync());
-            if (!string.IsNullOrEmpty(purpose))
+            try
             {
-                ws.Options.SetRequestHeader("Purpose", purpose);
+                ws.Options.SetRequestHeader("Authorization", authorization);
+                if (!string.IsNullOrEmpty(purpose))
+                {
+                    ws.Options.SetRequestHeader("Purpose", purpose);
+                }
+
+                logger.LogInformation("Connecting WebSocket to {Url} with purpose {Purpose}", url, purpose);
+                await ws.ConnectAsync(new Uri(url), cancellationToken);
+                return ws;
             }
-
-            logger.LogInformation("Connecting WebSocket to {Url} with purpose {Purpose}", url, purpose);
-            await ws.ConnectAsync(new Uri(url), cancellationToken);
-
-            return ws;
+            catch
+            {
+                ws.Dispose();
+                throw;
+            }
         }
 
-        private async Task<ReceiveLoopResult> StartReceiveLoopAsync(
+        internal async Task<ReceiveLoopResult> StartReceiveLoopAsync(
             Guid subscriptionId,
-            ClientWebSocket ws,
+            WebSocket ws,
             Func<string, Task<bool>> onMessageAsync,
             CancellationToken cancellationToken,
             ICounterLogger? counterLogger,
@@ -431,7 +444,9 @@ namespace Morningstar.Streaming.Client.Clients
                     }
                     catch (OperationCanceledException) when (shutdownCancellationToken.IsCancellationRequested)
                     {
-                        return new ReceiveLoopResult(false, pendingDisconnectKind);
+                        // Heartbeat failure also cancels this token. Only an explicit stop or
+                        // retirement should suppress the reconnect decision after cleanup.
+                        break;
                     }
                     catch (Exception ex)
                     {
@@ -481,8 +496,8 @@ namespace Morningstar.Streaming.Client.Clients
             return new ReceiveLoopResult(shouldReconnect, pendingDisconnectKind);
         }
 
-        /// <summary>Sends our Close frame via <see cref="ClientWebSocket.CloseOutputAsync"/> (not <c>CloseAsync</c>, which would discard in-flight messages) and keeps the receive loop draining until the server acks or <see cref="GracefulCloseDrainTimeout"/> elapses.</summary>
-        private async Task BeginGracefulCloseAsync(ClientWebSocket ws, CancellationTokenSource shutdownCancellationTokenSource)
+        /// <summary>Sends our Close frame via <see cref="WebSocket.CloseOutputAsync"/> (not <c>CloseAsync</c>, which would discard in-flight messages) and keeps the receive loop draining until the server acks or <see cref="GracefulCloseDrainTimeout"/> elapses.</summary>
+        private async Task BeginGracefulCloseAsync(WebSocket ws, CancellationTokenSource shutdownCancellationTokenSource)
         {
             try
             {
@@ -513,7 +528,7 @@ namespace Morningstar.Streaming.Client.Clients
         private async Task ProcessMessageChannelAsync(
             Guid subscriptionId,
             ChannelReader<IncomingMessage> reader,
-            ClientWebSocket ws,
+            WebSocket ws,
             Func<string, Task<bool>> onMessageAsync,
             Action updateLastHeartbeat,
             CancellationTokenSource shutdownCancellationTokenSource,
@@ -609,7 +624,7 @@ namespace Morningstar.Streaming.Client.Clients
 
         private async Task<bool> HandleHeartbeatAsync(
             Guid subscriptionId,
-            ClientWebSocket ws,
+            WebSocket ws,
             Action updateLastHeartbeat,
             CancellationTokenSource shutdownCancellationTokenSource,
             CancellationToken cancellationToken)
@@ -623,7 +638,7 @@ namespace Morningstar.Streaming.Client.Clients
                 cancellationToken);
         }
 
-        private static void AbortWebSocket(ClientWebSocket ws)
+        private static void AbortWebSocket(WebSocket ws)
         {
             if (ws.State == WebSocketState.Closed || ws.State == WebSocketState.Aborted)
             {
@@ -764,7 +779,7 @@ namespace Morningstar.Streaming.Client.Clients
         }
 
         private async Task StartHeartbeatMonitorAsync(
-            ClientWebSocket ws,
+            WebSocket ws,
             Func<DateTime> getLastHeartbeat,
             CancellationTokenSource shutdownCancellationTokenSource,
             CancellationToken cancellationToken)
@@ -785,7 +800,7 @@ namespace Morningstar.Streaming.Client.Clients
 
         private async Task<bool> TrySendHeartbeatAckAsync(
             Guid subscriptionId,
-            ClientWebSocket ws,
+            WebSocket ws,
             CancellationTokenSource shutdownCancellationTokenSource,
             CancellationToken cancellationToken)
         {

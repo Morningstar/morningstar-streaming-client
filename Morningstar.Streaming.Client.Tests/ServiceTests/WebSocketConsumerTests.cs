@@ -957,10 +957,10 @@ namespace Morningstar.Streaming.Client.Tests.ServiceTests
                 });
 
             var mockObserver = new Mock<IWebSocketConsumerObserver>();
-            ArbitrationOutcome? capturedOutcome = null;
+            var outcomeReceived = new TaskCompletionSource<ArbitrationOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
             mockObserver
                 .Setup(o => o.OnArbitrationCompleted(It.IsAny<ArbitrationOutcome>()))
-                .Callback<ArbitrationOutcome>(outcome => capturedOutcome = outcome);
+                .Callback<ArbitrationOutcome>(outcome => outcomeReceived.TrySetResult(outcome));
 
             var consumer = new WebSocketConsumer(
                 mockCounterLogger.Object,
@@ -997,17 +997,19 @@ namespace Morningstar.Streaming.Client.Tests.ServiceTests
             await incomingMessageHandler!(messageA);
             retiringRunTcs.TrySetResult();
 
+            var capturedOutcome = await outcomeReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await cts.CancelAsync();
-            await Task.WhenAny(consumeTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            await consumeTask.WaitAsync(TimeSpan.FromSeconds(5));
 
             // Assert
-            capturedOutcome.Should().NotBeNull();
-            capturedOutcome!.Value.Confirmed.Should().BeFalse(
+            capturedOutcome.Confirmed.Should().BeFalse(
                 "PERF-B was delivered by the retiring connection but never echoed by the incoming one, so not every instrument has proven catch-up");
         }
 
-        [Fact]
-        public async Task StartConsumingAsync_SecondSequentialHandover_StillRequiresItsOwnConfirmation()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task StartConsumingAsync_SecondSequentialHandover_UsesItsOwnConfirmation(bool echoSecondMessage)
         {
             // Arrange - regression test: ArbitrationCoordinator is reused across every handover for a
             // consumer's lifetime, so a stale already-completed confirmation task from the FIRST
@@ -1042,7 +1044,7 @@ namespace Morningstar.Streaming.Client.Tests.ServiceTests
                     It.IsAny<CancellationToken>(),
                     It.IsAny<Action<string>>(),
                     It.IsAny<Action<string>>()))
-                .Returns((Guid _, string _, string? _, Func<string, Task<bool>> onMessage, TaskCompletionSource<bool> tcs, CancellationToken token, ICounterLogger? _, ILatencyLogger? _, ISequenceLogger? _, SequenceGapDetector? _, Action<int?> onNotice, CancellationToken _, Action<string> _, Action<string> _) =>
+                .Returns((Guid _, string _, string? _, Func<string, Task<bool>> onMessage, TaskCompletionSource<bool> tcs, CancellationToken token, ICounterLogger? _, ILatencyLogger? _, ISequenceLogger? _, SequenceGapDetector? _, Action<int?> onNotice, CancellationToken gracefulClose, Action<string> _, Action<string> _) =>
                 {
                     tcs.TrySetResult(true);
 
@@ -1055,6 +1057,7 @@ namespace Morningstar.Streaming.Client.Tests.ServiceTests
                         case 2:
                             secondMessageHandler = onMessage;
                             capturedSecondNotice = onNotice;
+                            gracefulClose.Register(() => secondRunTcs.TrySetResult());
                             secondConnectedSignal.TrySetResult();
                             return secondRunTcs.Task;
                         default:
@@ -1066,9 +1069,17 @@ namespace Morningstar.Streaming.Client.Tests.ServiceTests
 
             var mockObserver = new Mock<IWebSocketConsumerObserver>();
             var capturedOutcomes = new List<ArbitrationOutcome>();
+            var secondOutcome = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             mockObserver
                 .Setup(o => o.OnArbitrationCompleted(It.IsAny<ArbitrationOutcome>()))
-                .Callback<ArbitrationOutcome>(outcome => capturedOutcomes.Add(outcome));
+                .Callback<ArbitrationOutcome>(outcome =>
+                {
+                    capturedOutcomes.Add(outcome);
+                    if (capturedOutcomes.Count == 2)
+                    {
+                        secondOutcome.TrySetResult();
+                    }
+                });
 
             var consumer = new WebSocketConsumer(
                 mockCounterLogger.Object,
@@ -1093,33 +1104,37 @@ namespace Morningstar.Streaming.Client.Tests.ServiceTests
             capturedFirstNotice.Should().NotBeNull();
             capturedFirstNotice!(null);
 
-            await Task.WhenAny(secondConnectedSignal.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+            await secondConnectedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             const string messageA = "{\"PerformanceId\":\"PERF-A\",\"EventType\":\"Trade\",\"SequenceNumber\":1}";
             await initialMessageHandler!(messageA);
             await secondMessageHandler!(messageA);
             initialRunTcs.TrySetResult();
 
-            // Second handover: retiring (the former incoming) delivers a NEW PerformanceId that the
-            // new incoming connection never echoes, then ends on its own without ever being confirmed.
             capturedSecondNotice.Should().NotBeNull();
             capturedSecondNotice!(null);
 
-            await Task.WhenAny(thirdConnectedSignal.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+            await thirdConnectedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             const string messageC = "{\"PerformanceId\":\"PERF-C\",\"EventType\":\"Trade\",\"SequenceNumber\":1}";
             await secondMessageHandler!(messageC);
-            secondRunTcs.TrySetResult();
+            if (echoSecondMessage)
+            {
+                await thirdMessageHandler!(messageC);
+            }
+            else
+            {
+                secondRunTcs.TrySetResult();
+            }
 
+            await secondOutcome.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await cts.CancelAsync();
-            await Task.WhenAny(consumeTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            await consumeTask.WaitAsync(TimeSpan.FromSeconds(5));
 
             // Assert
             capturedOutcomes.Should().HaveCount(2);
             capturedOutcomes[0].Confirmed.Should().BeTrue("the first handover genuinely echoed PERF-A");
-            capturedOutcomes[1].Confirmed.Should().BeFalse(
-                "PERF-C was never echoed by the second incoming connection, so this handover must not " +
-                "resolve as confirmed just because the FIRST handover's confirmation was already completed");
+            capturedOutcomes[1].Confirmed.Should().Be(echoSecondMessage);
         }
 
         [Fact]
