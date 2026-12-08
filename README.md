@@ -20,6 +20,12 @@ This library provides a reusable, framework-agnostic implementation for interact
 - ✅ **Dependency injection ready**
 - ✅ **Configurable via appsettings.json**
 
+### WebSocket handovers
+
+On an arbitration notice, the client opens a replacement alongside the original. The duplicate-confirmation deadline does not force the original to close while the replacement is still connecting or unavailable. A connected replacement can take over without duplicate confirmation (for example, on a quiet stream).
+
+If the replacement fails, the client keeps the original session running when possible. If neither remains, it starts one fresh retry cycle under the same subscription ID, with a two-minute connection deadline. `ReplacementFailed` describes the handover, not the end of the subscription; recovery can still succeed. Data may be interrupted while neither socket is connected.
+
 ## Dependencies
 
 This library uses standard Microsoft.Extensions.* abstractions for:

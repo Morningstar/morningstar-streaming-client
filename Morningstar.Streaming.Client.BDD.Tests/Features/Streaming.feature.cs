@@ -364,17 +364,17 @@ namespace Morningstar.Streaming.Client.BDD.Tests.Features
             this.ScenarioCleanup();
         }
         
-        [Xunit.SkippableFactAttribute(DisplayName="Admin disconnect notice handover ends the subscription when the replacement fails" +
-            "")]
+        [Xunit.SkippableFactAttribute(DisplayName="Admin disconnect notice handover recovers the subscription after the replacement " +
+            "fails")]
         [Xunit.TraitAttribute("FeatureTitle", "Morningstar Streaming Client")]
-        [Xunit.TraitAttribute("Description", "Admin disconnect notice handover ends the subscription when the replacement fails" +
-            "")]
-        public void AdminDisconnectNoticeHandoverEndsTheSubscriptionWhenTheReplacementFails()
+        [Xunit.TraitAttribute("Description", "Admin disconnect notice handover recovers the subscription after the replacement " +
+            "fails")]
+        public void AdminDisconnectNoticeHandoverRecoversTheSubscriptionAfterTheReplacementFails()
         {
             string[] tagsOfScenario = ((string[])(null));
             System.Collections.Specialized.OrderedDictionary argumentsOfScenario = new System.Collections.Specialized.OrderedDictionary();
-            TechTalk.SpecFlow.ScenarioInfo scenarioInfo = new TechTalk.SpecFlow.ScenarioInfo("Admin disconnect notice handover ends the subscription when the replacement fails" +
-                    "", null, tagsOfScenario, argumentsOfScenario, featureTags);
+            TechTalk.SpecFlow.ScenarioInfo scenarioInfo = new TechTalk.SpecFlow.ScenarioInfo("Admin disconnect notice handover recovers the subscription after the replacement " +
+                    "fails", null, tagsOfScenario, argumentsOfScenario, featureTags);
 #line 69
     this.ScenarioInitialize(scenarioInfo);
 #line hidden
@@ -404,12 +404,73 @@ namespace Morningstar.Streaming.Client.BDD.Tests.Features
             testRunner.And("the replacement connection fails to establish", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
 #line hidden
 #line 76
-            testRunner.And("the original connection is closed by the server", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
-#line hidden
-#line 77
         testRunner.Then("the arbitration outcome is reported as \"ReplacementConnectionFailed\"", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "Then ");
 #line hidden
+#line 77
+        testRunner.And("the original connection is still running", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
+#line hidden
 #line 78
+        testRunner.And("the subscription is still active", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
+#line hidden
+#line 79
+        testRunner.When("the original connection is closed by the server", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "When ");
+#line hidden
+#line 80
+        testRunner.Then("the subscription recovers on a fresh connection", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "Then ");
+#line hidden
+#line 81
+        testRunner.And("the subscription is still active", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
+#line hidden
+            }
+            this.ScenarioCleanup();
+        }
+
+        [Xunit.SkippableFactAttribute(DisplayName="Admin disconnect notice handover ends the subscription when recovery is exhausted" +
+            "")]
+        [Xunit.TraitAttribute("FeatureTitle", "Morningstar Streaming Client")]
+        [Xunit.TraitAttribute("Description", "Admin disconnect notice handover ends the subscription when recovery is exhausted" +
+            "")]
+        public void AdminDisconnectNoticeHandoverEndsTheSubscriptionWhenRecoveryIsExhausted()
+        {
+            string[] tagsOfScenario = ((string[])(null));
+            System.Collections.Specialized.OrderedDictionary argumentsOfScenario = new System.Collections.Specialized.OrderedDictionary();
+            TechTalk.SpecFlow.ScenarioInfo scenarioInfo = new TechTalk.SpecFlow.ScenarioInfo("Admin disconnect notice handover ends the subscription when recovery is exhausted" +
+                    "", null, tagsOfScenario, argumentsOfScenario, featureTags);
+#line 83
+    this.ScenarioInitialize(scenarioInfo);
+#line hidden
+            if ((TagHelper.ContainsIgnoreTag(tagsOfScenario) || TagHelper.ContainsIgnoreTag(featureTags)))
+            {
+                testRunner.SkipScenario();
+            }
+            else
+            {
+                this.ScenarioStart();
+#line 84
+        testRunner.Given("I have a valid subscribe request", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "Given ");
+#line hidden
+#line 85
+            testRunner.And("the WebSocket consumer supports arbitration", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
+#line hidden
+#line 86
+        testRunner.When("I create a subscription", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "When ");
+#line hidden
+#line 87
+            testRunner.And("an admin disconnect notice with arbitration enabled is received", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
+#line hidden
+#line 88
+            testRunner.And("the replacement connection fails to establish", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
+#line hidden
+#line 89
+            testRunner.And("the original connection is closed by the server", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
+#line hidden
+#line 90
+            testRunner.And("the recovery connection fails to establish", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
+#line hidden
+#line 91
+        testRunner.Then("the arbitration outcome is reported as \"ReplacementConnectionFailed\"", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "Then ");
+#line hidden
+#line 92
         testRunner.And("the subscription is no longer active", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
 #line hidden
             }
@@ -427,7 +488,7 @@ namespace Morningstar.Streaming.Client.BDD.Tests.Features
             System.Collections.Specialized.OrderedDictionary argumentsOfScenario = new System.Collections.Specialized.OrderedDictionary();
             TechTalk.SpecFlow.ScenarioInfo scenarioInfo = new TechTalk.SpecFlow.ScenarioInfo("Admin disconnect notice without arbitration enabled does not trigger a replacemen" +
                     "t connection", null, tagsOfScenario, argumentsOfScenario, featureTags);
-#line 81
+#line 95
     this.ScenarioInitialize(scenarioInfo);
 #line hidden
             if ((TagHelper.ContainsIgnoreTag(tagsOfScenario) || TagHelper.ContainsIgnoreTag(featureTags)))
@@ -437,28 +498,28 @@ namespace Morningstar.Streaming.Client.BDD.Tests.Features
             else
             {
                 this.ScenarioStart();
-#line 82
+#line 96
         testRunner.Given("I have a valid subscribe request", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "Given ");
 #line hidden
-#line 83
+#line 97
             testRunner.And("the WebSocket consumer supports arbitration", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
 #line hidden
-#line 84
+#line 98
         testRunner.When("I create a subscription", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "When ");
 #line hidden
-#line 85
+#line 99
             testRunner.And("messages are successfully being received", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
 #line hidden
-#line 86
+#line 100
             testRunner.And("an admin disconnect notice with arbitration disabled is received", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
 #line hidden
-#line 87
+#line 101
             testRunner.And("the original connection is closed by the server", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
 #line hidden
-#line 88
+#line 102
         testRunner.Then("no replacement connection is created", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "Then ");
 #line hidden
-#line 89
+#line 103
         testRunner.And("the subscription is no longer active", ((string)(null)), ((TechTalk.SpecFlow.Table)(null)), "And ");
 #line hidden
             }

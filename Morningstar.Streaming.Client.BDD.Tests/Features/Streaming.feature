@@ -66,14 +66,28 @@ Feature: Morningstar Streaming Client
         And the subscription is still active
 
 
-    Scenario: Admin disconnect notice handover ends the subscription when the replacement fails
+    Scenario: Admin disconnect notice handover recovers the subscription after the replacement fails
         Given I have a valid subscribe request
             And the WebSocket consumer supports arbitration
         When I create a subscription
             And messages are successfully being received
             And an admin disconnect notice with arbitration enabled is received
             And the replacement connection fails to establish
+        Then the arbitration outcome is reported as "ReplacementConnectionFailed"
+        And the original connection is still running
+        And the subscription is still active
+        When the original connection is closed by the server
+        Then the subscription recovers on a fresh connection
+        And the subscription is still active
+
+    Scenario: Admin disconnect notice handover ends the subscription when recovery is exhausted
+        Given I have a valid subscribe request
+            And the WebSocket consumer supports arbitration
+        When I create a subscription
+            And an admin disconnect notice with arbitration enabled is received
+            And the replacement connection fails to establish
             And the original connection is closed by the server
+            And the recovery connection fails to establish
         Then the arbitration outcome is reported as "ReplacementConnectionFailed"
         And the subscription is no longer active
 
