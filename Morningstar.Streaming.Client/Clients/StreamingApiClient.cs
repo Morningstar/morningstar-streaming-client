@@ -917,30 +917,26 @@ namespace Morningstar.Streaming.Client.Clients
 
         private static bool IsExpectedDisconnect(JObject payload)
         {
-            var eventType = GetPropertyCaseInsensitive(payload, "EventType")?.Value<string>();
-            if (string.Equals(eventType, EventTypes.Admin, StringComparison.OrdinalIgnoreCase))
-            {
-                var message = GetPropertyCaseInsensitive(payload, "Message");
-                return string.Equals(
-                    GetPropertyCaseInsensitive(message, "NoticeType")?.Value<string>(),
-                    "Disconnect",
-                    StringComparison.OrdinalIgnoreCase);
-            }
-
-            var eventTypes = GetPropertyCaseInsensitive(payload, "EventTypes") as JArray;
-            var hasAdminEventType = eventTypes?.Values<string>()
-                .Any(value => string.Equals(value, EventTypes.Admin, StringComparison.OrdinalIgnoreCase)) == true;
-
-            if (!hasAdminEventType)
-            {
-                return false;
-            }
-
-            var admin = GetPropertyCaseInsensitive(payload, "Admin");
+            var noticePayload = GetAdminNotice(payload);
             return string.Equals(
-                GetPropertyCaseInsensitive(admin, "NoticeType")?.Value<string>(),
+                GetPropertyCaseInsensitive(noticePayload, "NoticeType")?.Value<string>(),
                 "Disconnect",
                 StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// The notice of an Admin message, or null for any other event type.
+        /// JSON frames carry it in "message"; Avro frames, decoded with the ClientMessage schema, carry it in "admin".
+        /// </summary>
+        private static JToken? GetAdminNotice(JObject payload)
+        {
+            var eventType = GetPropertyCaseInsensitive(payload, "EventType")?.Value<string>();
+            if (!string.Equals(eventType, EventTypes.Admin, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            return GetPropertyCaseInsensitive(payload, "Message") ?? GetPropertyCaseInsensitive(payload, "Admin");
         }
 
         /// <summary>
@@ -955,12 +951,7 @@ namespace Morningstar.Streaming.Client.Clients
 
             try
             {
-                var payload = JObject.Parse(jsonMessage);
-                var eventType = GetPropertyCaseInsensitive(payload, "EventType")?.Value<string>();
-
-                var noticePayload = string.Equals(eventType, EventTypes.Admin, StringComparison.OrdinalIgnoreCase)
-                    ? GetPropertyCaseInsensitive(payload, "Message")
-                    : GetPropertyCaseInsensitive(payload, "Admin");
+                var noticePayload = GetAdminNotice(JObject.Parse(jsonMessage));
 
                 if (GetPropertyCaseInsensitive(noticePayload, "Arbitrate")?.Value<bool?>() != true)
                 {

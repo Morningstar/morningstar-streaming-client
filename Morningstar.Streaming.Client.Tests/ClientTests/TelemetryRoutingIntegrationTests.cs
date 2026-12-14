@@ -88,15 +88,14 @@ namespace Morningstar.Streaming.Client.Tests.ClientTests
         }
 
         [Fact]
-        public void AvroArrayEnvelope_ResolvesEventType_AndIsClassified()
+        public void AvroClientMessageEnvelope_ResolvesEventType_AndIsClassified()
         {
-            // Avro-derived JSON exposes the event type as a single-element "EventTypes" array;
-            // the envelope maps it onto the singular EventType before classification.
+            // Avro frames decoded with the ClientMessage schema give camelCase JSON with a single eventType string.
             var json = JsonConvert.SerializeObject(new
             {
-                EventTypes = new[] { EventTypes.Trade },
-                PerformanceId = PerfId,
-                SequenceNumber = 1L
+                eventType = EventTypes.Trade,
+                performanceId = PerfId,
+                sequenceNumber = 1L
             });
 
             Feed(json);
