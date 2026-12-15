@@ -304,9 +304,9 @@ namespace Morningstar.Streaming.Client.Tests.ClientTests
         {
             var jsonMessage = """
                                 {
-                                    "EventTypes": ["Admin"],
-                                    "Admin": {
-                                        "NoticeType": "Disconnect"
+                                    "eventType": "Admin",
+                                    "admin": {
+                                        "noticeType": "Disconnect"
                                     }
                                 }
                                 """;
@@ -433,10 +433,10 @@ namespace Morningstar.Streaming.Client.Tests.ClientTests
         {
             var jsonMessage = """
                             {
-                                "EventTypes": ["Admin"],
-                                "Admin": {
-                                    "NoticeType": "Disconnect",
-                                    "Arbitrate": true
+                                "eventType": "Admin",
+                                "admin": {
+                                    "noticeType": "Disconnect",
+                                    "arbitrate": true
                                 }
                             }
                             """;
@@ -449,9 +449,9 @@ namespace Morningstar.Streaming.Client.Tests.ClientTests
         {
             var jsonMessage = """
                             {
-                                "EventTypes": ["Admin"],
-                                "Admin": {
-                                    "NoticeType": "Disconnect"
+                                "eventType": "Admin",
+                                "admin": {
+                                    "noticeType": "Disconnect"
                                 }
                             }
                             """;
@@ -552,9 +552,9 @@ namespace Morningstar.Streaming.Client.Tests.ClientTests
         {
             var jsonMessage = """
                             {
-                                "EventTypes": ["Admin"],
-                                "Admin": {
-                                    "NoticeType": "Disconnect"
+                                "eventType": "Admin",
+                                "admin": {
+                                    "noticeType": "Disconnect"
                                 }
                             }
                             """;

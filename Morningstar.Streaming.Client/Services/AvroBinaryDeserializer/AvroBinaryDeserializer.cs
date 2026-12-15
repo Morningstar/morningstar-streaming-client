@@ -15,7 +15,9 @@ using Newtonsoft.Json;
 namespace Morningstar.Streaming.Client.Services.AvroBinaryDeserializer
 {
     /// <summary>
-    /// Service for deserializing Confluent Kafka Avro binary data into JSON string or strongly-typed objects.
+    /// Service for deserializing streaming Avro frames into JSON string or strongly-typed objects.
+    /// Each binary WebSocket frame is one plain Avro-encoded ClientMessage, with no header bytes;
+    /// it is decoded with the schema from the streaming/schema endpoint.
     /// Supports both GenericRecord and SpecificRecord deserialization.
     /// Lazy loads the Avro schema on first deserialization.
     /// </summary>
@@ -63,26 +65,16 @@ namespace Morningstar.Streaming.Client.Services.AvroBinaryDeserializer
 
         public async Task<T?> DeserializeAsync<T>(byte[] binaryData)
         {
-            // byte 0   = magic byte (0)
-            // byte 1-4 = schema id
-            const int confluentHeaderSize = 5;
-
-            if (binaryData.Length <= confluentHeaderSize)
+            if (binaryData.Length == 0)
             {
                 throw new InvalidOperationException("Invalid Avro payload.");
-            }
-
-            if (binaryData[0] != 0x00)
-            {
-                throw new InvalidOperationException("Unknown Avro magic byte.");
             }
 
             // Ensure schema and reader are loaded/cached
             var readerThreadLocal = genericRecordReader ?? await EnsureGenericRecordReaderAsync();
 
-            // Deserialize Avro binary directly from the original buffer (avoid payload copy)
-            var payloadLength = binaryData.Length - confluentHeaderSize;
-            using var inputStream = new MemoryStream(binaryData, confluentHeaderSize, payloadLength, writable: false);
+            // Each frame is a plain Avro-encoded ClientMessage: decode it from the first byte.
+            using var inputStream = new MemoryStream(binaryData, writable: false);
             var decoder = new BinaryDecoder(inputStream);
             var reader = readerThreadLocal.Value!;
             var record = reader.Read(null!, decoder);
@@ -93,47 +85,29 @@ namespace Morningstar.Streaming.Client.Services.AvroBinaryDeserializer
         public TSpecificRecord DeserializeSpecific<TSpecificRecord>(ReadOnlyMemory<byte> binaryData)
            where TSpecificRecord : class, ISpecificRecord, new()
         {
-            if (binaryData.Length < 6)
+            if (binaryData.IsEmpty)
             {
                 throw new InvalidOperationException("Invalid Avro payload.");
             }
 
-            if (binaryData.Span[0] != 0x00)
-            {
-                throw new InvalidOperationException("Unknown Avro magic byte.");
-            }
-
-            // Strip Confluent header
-            // byte 0   = magic byte (0)
-            // byte 1-4 = schema id
-            const int confluentHeaderSize = 5;
-
             // Fast-path: avoid copying the payload as the ReadOnlyMemory is backed by a byte[].
             if (MemoryMarshal.TryGetArray(binaryData, out var segment) && segment.Array != null)
             {
-                var payloadOffset = segment.Offset + confluentHeaderSize;
-                var payloadLength = segment.Count - confluentHeaderSize;
-                if (payloadLength <= 0)
-                {
-                    throw new InvalidOperationException("Invalid Avro payload.");
-                }
-
-                using var inputStream = new MemoryStream(segment.Array, payloadOffset, payloadLength, writable: false);
+                using var inputStream = new MemoryStream(segment.Array, segment.Offset, segment.Count, writable: false);
                 var decoder = new BinaryDecoder(inputStream);
                 var reader = ReaderCache<TSpecificRecord>.Reader.Value!;
                 return reader.Read(default!, decoder);
             }
 
             // Fallback: rent buffer from pool and copy payload.
-            var fallbackPayloadLength = binaryData.Length - confluentHeaderSize;
-            var buffer = ArrayPool<byte>.Shared.Rent(fallbackPayloadLength);
+            var payloadLength = binaryData.Length;
+            var buffer = ArrayPool<byte>.Shared.Rent(payloadLength);
 
             try
             {
-                // Copy payload portion to rented buffer
-                binaryData.Slice(confluentHeaderSize).Span.CopyTo(buffer);
+                binaryData.Span.CopyTo(buffer);
 
-                using var inputStream = new MemoryStream(buffer, 0, fallbackPayloadLength, writable: false);
+                using var inputStream = new MemoryStream(buffer, 0, payloadLength, writable: false);
                 var decoder = new BinaryDecoder(inputStream);
                 var reader = ReaderCache<TSpecificRecord>.Reader.Value!;
 
